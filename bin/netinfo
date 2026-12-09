@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# netinfo — résumé de la configuration réseau de la carte qui sort vers Internet.
+#
+# Usage : netinfo [interface]
+#         netinfo -h | --help
+#   Sans argument, prend l'interface qui porte la route par défaut
+#   (en ignorant les tunnels : tailscale, wireguard, tun, lo).
+#
+# Réglage (variable d'environnement) :
+#   NETINFO_IP_URL   service qui renvoie l'IP publique
+#                    (défaut : https://api.ipify.org)
+#
+# Dépendances : iproute2 (ip). Optionnelles : iw (détails Wi-Fi), nmcli
+# (NetworkManager), resolvectl (systemd-resolved), curl (IP publique),
+# hwdata (noms des fabricants à partir des adresses MAC).
+#
+# La partie DNS reconnaît un relais local chiffrant (dnscrypt-proxy, stubby).
+
+set -uo pipefail
+
+case "${1:-}" in
+    -h|--help) sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+esac
+IP_URL="${NETINFO_IP_URL:-https://api.ipify.org}"
+[ "$(locale charmap 2>/dev/null)" = UTF-8 ] || LC_ALL=C.UTF-8   # pour aligner les libellés accentués
+
+# --- Affichage ---------------------------------------------------------------
+if [ -t 1 ]; then BOLD=$'\033[1m'; YEL=$'\033[33m'; RST=$'\033[0m'; else BOLD=''; YEL=''; RST=''; fi
+section() { printf '\n%s== %s%s\n' "$BOLD" "$1" "$RST"; }
+row()     { local n=$(( 20 - ${#1} )); (( n < 1 )) && n=1; printf '  %s%*s%s\n' "$1" "$n" '' "${2:--}"; }   # alignement en caractères, pas en octets
+warn()    { printf '  %s! %s%s\n' "$YEL" "$1" "$RST"; }
+have()    { command -v "$1" >/dev/null 2>&1; }
+
+# --- Outils ------------------------------------------------------------------
+ip_() { command ip -color=never "$@"; }   # ignore les alias de couleur
+
+# Fabricant à partir d'une adresse MAC (base IEEE locale fournie par hwdata).
+vendor() {
+    local f=/usr/share/hwdata/oui.txt oui
+    [ -r "$f" ] || return 0
+    oui=$(printf '%s' "$1" | tr -d ':-' | cut -c1-6 | tr '[:lower:]' '[:upper:]')
+    awk -v o="$oui" 'index($0, o) == 1 && /base 16/ { sub(/.*\(base 16\)[ \t]*/, ""); print; exit }' "$f"
+}
+mac_with_vendor() {
+    local v
+    v=$(vendor "$1")
+    printf '%s%s' "$1" "${v:+ ($v)}"
+}
+
+# --- Choix de l'interface ----------------------------------------------------
+iface="${1:-$(ip_ -4 route show default | awk '$5 !~ /^(tailscale|wg|tun|lo)/ { print $5; exit }')}"
+if [ -z "$iface" ] || [ ! -d "/sys/class/net/$iface" ]; then
+    echo "netinfo : interface introuvable (${iface:-aucune route par défaut})" >&2
+    exit 1
+fi
+sysf() { cat "/sys/class/net/$iface/$1" 2>/dev/null; }
+is_wifi=false; [ -d "/sys/class/net/$iface/wireless" ] && is_wifi=true
+
+# --- Interface ---------------------------------------------------------------
+section "Interface"
+row "Nom" "$iface"
+row "Type" "$($is_wifi && echo Wi-Fi || echo Ethernet)"
+row "État" "$(sysf operstate)"
+row "MAC" "$(mac_with_vendor "$(sysf address)")"
+row "MTU" "$(sysf mtu)"
+drv=$(readlink "/sys/class/net/$iface/device/driver" 2>/dev/null)
+row "Pilote" "${drv##*/}"
+if ! $is_wifi; then
+    row "Vitesse" "$(sysf speed) Mb/s, duplex $(sysf duplex)"
+fi
+if have nmcli; then
+    row "Connexion" "$(nmcli -g GENERAL.CONNECTION device show "$iface" 2>/dev/null)"
+fi
+
+# --- Wi-Fi -------------------------------------------------------------------
+if $is_wifi; then
+    section "Wi-Fi"
+    if have iw; then
+        link=$(iw dev "$iface" link 2>/dev/null)
+        if printf '%s' "$link" | grep -q '^Connected to'; then
+            bssid=$(printf '%s\n' "$link" | awk '/^Connected to/ { print $3 }')
+            freq=$(printf '%s\n' "$link"  | awk '/freq:/ { print int($2) }')
+            if   [ "${freq:-0}" -lt 3000 ]; then band="2,4 GHz"
+            elif [ "${freq:-0}" -lt 5950 ]; then band="5 GHz"
+            else band="6 GHz"; fi
+            row "Réseau (SSID)" "$(printf '%s\n' "$link" | sed -n 's/^\s*SSID: //p')"
+            row "Borne (BSSID)" "$(mac_with_vendor "$bssid")"
+            row "Fréquence" "$freq MHz ($band)"
+            row "Signal" "$(printf '%s\n' "$link" | sed -n 's/^\s*signal: //p')"
+            row "Débit réception" "$(printf '%s\n' "$link" | sed -n 's/^\s*rx bitrate: \([^ ]* [^ ]*\).*/\1/p')"
+            row "Débit émission" "$(printf '%s\n' "$link" | sed -n 's/^\s*tx bitrate: \([^ ]* [^ ]*\).*/\1/p')"
+        else
+            row "État radio" "non connecté"
+        fi
+    else
+        warn "installe le paquet « iw » pour voir la borne, le signal et le débit"
+    fi
+fi
+
+# --- IPv4 --------------------------------------------------------------------
+section "IPv4"
+mapfile -t v4 < <(ip_ -4 -o addr show dev "$iface" | awk '{ print $4 }')
+row "Adresse(s)" "${v4[*]:-}"
+gw=$(ip_ -4 route show default dev "$iface" | awk '{ print $3; exit }')
+row "Passerelle" "$gw"
+if [ -n "$gw" ]; then
+    gwmac=$(ip_ neigh show "$gw" dev "$iface" | awk '{ for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i + 1) }')
+    [ -n "$gwmac" ] && row "MAC passerelle" "$(mac_with_vendor "$gwmac")"
+fi
+ndef=$(ip_ -4 route show default dev "$iface" | wc -l)
+[ "${#v4[@]}" -gt 1 ] && warn "${#v4[@]} adresses IPv4 sur la même carte (souvent deux clients DHCP)"
+[ "$ndef" -gt 1 ]     && warn "$ndef routes par défaut sur cette carte"
+
+# --- IPv6 --------------------------------------------------------------------
+section "IPv6"
+mapfile -t v6 < <(ip_ -6 -o addr show dev "$iface" scope global | awk '{ print $4 }')
+row "Adresse(s) globale(s)" "${v6[*]:-aucune (IPv6 locale seulement)}"
+
+# --- DNS ---------------------------------------------------------------------
+# systemd-resolved envoie une requête au réglage « Global » s'il a le domaine
+# de routage « ~. » (tout le DNS), sinon aux serveurs de l'interface.
+# Un serveur en 127.x / ::1 est un relais local : on regarde alors quel service
+# tourne (dnscrypt-proxy chiffre, les autres ne sont pas vérifiés).
+section "DNS"
+if have resolvectl; then
+    rdns()  { resolvectl dns    2>/dev/null | awk -v k="$1" 'index($0, k) == 1 { sub(/^[^:]*: */, ""); print }'; }
+    rdom()  { resolvectl domain 2>/dev/null | awk -v k="$1" 'index($0, k) == 1 { sub(/^[^:]*: */, ""); print }'; }
+    g_dns=$(rdns "Global:")
+    g_dom=$(rdom "Global:")
+    l_dns=$(resolvectl dns "$iface" 2>/dev/null | sed 's/^[^:]*: *//')
+    l_dom=$(resolvectl domain "$iface" 2>/dev/null | sed 's/^[^:]*: *//')
+    g_st=$(resolvectl status 2>/dev/null | awk 'NF == 0 { exit } { print }')
+    l_st=$(resolvectl status "$iface" 2>/dev/null)
+
+    if [ -n "$g_dns" ] && printf ' %s ' "$g_dom" | grep -q ' ~\. '; then
+        used="$g_dns"; scope="réglage global (tout le DNS)"; st="$g_st"
+    elif [ -n "$l_dns" ]; then
+        used="$l_dns"; scope="serveurs de $iface (donnés par le réseau)"; st="$l_st"
+    else
+        used="$g_dns"; scope="réglage global"; st="$g_st"
+    fi
+    row "Requêtes envoyées à" "${used:-aucun serveur}"
+    row "Choisi par" "$scope"
+
+    enc="non (DNS classique, en clair)"
+    if printf '%s' "$used" | grep -Eq '(^| )(127\.|::1|\[::1\])'; then
+        relay=""
+        for s in dnscrypt-proxy stubby unbound dnsmasq cloudflared; do
+            systemctl is-active --quiet "$s" 2>/dev/null && { relay="$s"; break; }
+        done
+        case "$relay" in
+            dnscrypt-proxy)
+                up=$(sed -n "s/^server_names *= *\[\(.*\)\]/\1/p" /etc/dnscrypt-proxy/dnscrypt-proxy.toml 2>/dev/null | tr -d "'\" ")
+                enc="oui : relais local dnscrypt-proxy (DoH ou DNSCrypt)${up:+, serveurs : $up}" ;;
+            stubby) enc="oui : relais local stubby (DoT)" ;;
+            "")     enc="? relais local, mais aucun service connu actif" ;;
+            *)      enc="? relais local $relay (chiffrement non vérifié)" ;;
+        esac
+    elif printf '%s' "$st" | grep -q '+DNSOverTLS'; then
+        enc="oui (DoT)"
+    fi
+    row "Chiffré" "$enc"
+    row "DNSSEC" "$(printf '%s\n' "$st" | grep -o 'DNSSEC=[^ ]*' | head -n1 | cut -d= -f2)"
+
+    if [ "$used" != "$l_dns" ] && [ -n "$l_dns" ]; then
+        row "Serveurs de $iface" "$l_dns${l_dom:+  (servent pour : $l_dom)}"
+        [ -n "$l_dom" ] && warn "les noms en ${l_dom// /, } partent vers ces serveurs, sans passer par le réglage global"
+    fi
+    if [ "$scope" = "serveurs de $iface (donnés par le réseau)" ] && [ -n "$g_dns" ]; then
+        warn "un DNS global existe ($g_dns) mais sans « ~. » : il n'est pas prioritaire"
+    fi
+else
+    row "Serveurs" "$(awk '/^nameserver/ { printf "%s ", $2 }' /etc/resolv.conf)"
+fi
+
+# --- DHCP --------------------------------------------------------------------
+section "DHCP"
+if have nmcli; then
+    opts=$(nmcli -g DHCP4.OPTION device show "$iface" 2>/dev/null | tr '|' '\n')
+    srv=$(printf '%s\n' "$opts" | sed -n 's/^ *dhcp_server_identifier = //p' | sed 's/ *$//')
+    case "$srv" in
+        1.1.1.1|192.0.2.1) srv="$srv (adresse virtuelle d'un contrôleur Wi-Fi, pas Cloudflare)" ;;
+    esac
+    row "Serveur DHCP" "$srv"
+    lease=$(printf '%s\n' "$opts" | sed -n 's/^ *dhcp_lease_time = //p' | sed 's/ *$//')
+    row "Durée du bail" "${lease:+$((lease / 60)) min}"
+fi
+
+# Qui gère cette interface ? (deux gestionnaires sur la même carte = deux baux DHCP)
+managers=()
+if systemctl is-active --quiet NetworkManager 2>/dev/null && have nmcli; then
+    nm_state=$(nmcli -g GENERAL.STATE device show "$iface" 2>/dev/null)
+    case "$nm_state" in *unmanaged*|"") ;; *) managers+=("NetworkManager") ;; esac
+fi
+if systemctl is-active --quiet systemd-networkd 2>/dev/null && have networkctl; then
+    nd_list=$(networkctl list --no-legend 2>/dev/null)
+    nd_setup=$(printf '%s\n' "$nd_list" | awk -v i="$iface" '$2 == i { print $5 }')
+    case "$nd_setup" in unmanaged|"") ;; *) managers+=("systemd-networkd") ;; esac
+    nd_others=$(printf '%s\n' "$nd_list" | awk -v i="$iface" '$2 != i && $5 != "unmanaged" && $5 != "" { printf "%s ", $2 }')
+fi
+systemctl is-active --quiet dhcpcd 2>/dev/null && managers+=("dhcpcd")
+row "Gèrent $iface" "${managers[*]:-aucun détecté}"
+[ "${#managers[@]}" -gt 1 ] && warn "${#managers[@]} gestionnaires sur $iface : chacun prend son bail DHCP, d'où les doubles adresses et routes"
+[ -n "${nd_others:-}" ] && row "networkd gère aussi" "$nd_others"
+
+# --- Sortie Internet ---------------------------------------------------------
+section "Sortie Internet"
+if have curl; then
+    row "IP publique (après NAT)" "$(curl -4 -s --max-time 4 "$IP_URL" || echo injoignable)"
+else
+    row "IP publique" "installe curl pour l'afficher"
+fi
+echo
