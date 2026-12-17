@@ -13,6 +13,7 @@ dans `docs/`.
 | Outil | Rôle | Doc |
 |---|---|---|
 | `netinfo` | résumé de la config réseau : carte, Wi-Fi, IP, DNS (et son chiffrement), DHCP, IP publique | [docs/netinfo.md](docs/netinfo.md) |
+| `wifi-ap` | borne Wi-Fi utilisée, bornes visibles et leur charge, suivi des changements de borne | [docs/wifi-ap.md](docs/wifi-ap.md) |
 
 ## Installation
 

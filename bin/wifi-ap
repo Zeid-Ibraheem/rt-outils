@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# wifi-ap : borne Wi-Fi utilisée, bornes visibles, charge annoncée, suivi des changements.
+# Fait partie de rt-outils. Aucune valeur propre à une machine dans ce fichier.
+set -euo pipefail
+
+VERSION="1.0"
+INTERVALLE="${WIFI_AP_INTERVALLE:-2}"   # secondes entre deux mesures en mode --suivre
+OUI_FICHIER="${WIFI_AP_OUI:-/usr/share/hwdata/oui.txt}"
+
+aide() {
+    cat <<'EOF'
+Usage : wifi-ap [OPTIONS] [INTERFACE]
+
+Sans option : affiche la borne utilisée (signal, débits, durée de connexion)
+puis toutes les bornes visibles, triées par signal, avec la charge qu'elles
+annoncent (nombre d'appareils connectés et occupation du canal) quand elles
+diffusent cette information.
+
+Options :
+  -s, --suivre     suit la connexion en continu et signale chaque changement
+                   de borne (Ctrl+C pour arrêter)
+  -h, --help       affiche cette aide
+  -V, --version    affiche la version
+
+INTERFACE : carte Wi-Fi à utiliser (par défaut, la première trouvée).
+
+Variables d'environnement :
+  WIFI_AP_INTERVALLE   secondes entre deux mesures en mode --suivre (défaut 2)
+  WIFI_AP_OUI          fichier des fabricants (défaut /usr/share/hwdata/oui.txt)
+
+Le balayage des bornes demande les droits root (sudo).
+EOF
+}
+
+SUIVRE=0
+IFACE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -s|--suivre) SUIVRE=1 ;;
+        -h|--help) aide; exit 0 ;;
+        -V|--version) echo "wifi-ap $VERSION"; exit 0 ;;
+        -*) echo "Option inconnue : $1 (voir wifi-ap --help)" >&2; exit 2 ;;
+        *) IFACE="$1" ;;
+    esac
+    shift
+done
+
+command -v iw >/dev/null || { echo "wifi-ap a besoin de « iw »." >&2; exit 1; }
+
+if [ -z "$IFACE" ]; then
+    IFACE=$(iw dev | awk '/Interface/ {print $2; exit}')
+fi
+[ -n "$IFACE" ] || { echo "Aucune carte Wi-Fi trouvée." >&2; exit 1; }
+
+if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
+
+# Fabricant à partir des 3 premiers octets de l'adresse MAC.
+fabricant() {
+    local prefixe
+    [ -r "$OUI_FICHIER" ] || { echo "?"; return; }
+    prefixe=$(echo "$1" | tr -d ':' | cut -c1-6 | tr 'a-f' 'A-F')
+    awk -v p="$prefixe" '$1 == p && $2 == "(base" { $1=$2=$3=""; sub(/^ +/, ""); print; f=1; exit } END { if (!f) print "?" }' "$OUI_FICHIER"
+}
+
+# Fréquence (MHz) vers bande et canal.
+bande_canal() {
+    awk -v f="$1" 'BEGIN {
+        f = int(f)
+        if (f >= 2412 && f <= 2484) { c = (f == 2484) ? 14 : (f - 2407) / 5; b = "2,4 GHz" }
+        else if (f >= 5150 && f <= 5895) { c = (f - 5000) / 5; b = "5 GHz" }
+        else if (f >= 5955 && f <= 7115) { c = (f - 5950) / 5; b = "6 GHz" }
+        else { c = "?"; b = "?" }
+        printf "%s|%s\n", b, c
+    }'
+}
+
+# Ligne « libellé : valeur » alignée sur le nombre de caractères (accents compris).
+champ() {
+    local libelle="$1" valeur="$2"
+    printf '  %s%*s %s\n' "$libelle" $((24 - ${#libelle})) "" "$valeur"
+}
+
+connexion() {
+    local lien station
+    lien=$(iw dev "$IFACE" link)
+    if echo "$lien" | grep -q "^Not connected"; then
+        echo "Non connecté."
+        return
+    fi
+    station=$(iw dev "$IFACE" station dump 2>/dev/null || true)
+    local bssid ssid freq signal tx rx duree retries echecs
+    bssid=$(echo "$lien" | awk '/^Connected to/ {print $3}')
+    ssid=$(echo "$lien" | sed -n 's/^\s*SSID: //p')
+    freq=$(echo "$lien" | awk '/freq:/ {print $2}')
+    signal=$(echo "$lien" | awk '/signal:/ {print $2}')
+    tx=$(echo "$lien" | sed -n 's/^\s*tx bitrate: \([0-9.]*\) MBit\/s.*/\1/p')
+    rx=$(echo "$lien" | sed -n 's/^\s*rx bitrate: \([0-9.]*\) MBit\/s.*/\1/p')
+    duree=$(echo "$station" | awk '/connected time:/ {print $3}')
+    retries=$(echo "$station" | awk '/tx retries:/ {print $3}')
+    echecs=$(echo "$station" | awk '/tx failed:/ {print $3}')
+    IFS="|" read -r b c < <(bande_canal "$freq")
+
+    echo "== Borne utilisée ($IFACE) =="
+    champ "Réseau" "${ssid:-?}"
+    champ "Borne (BSSID)" "$bssid ($(fabricant "$bssid"))"
+    champ "Bande" "$b, canal $c"
+    champ "Signal" "${signal:-?} dBm"
+    champ "Débit radio (théorique)" "envoi ${tx:-?} / réception ${rx:-?} Mbit/s"
+    if [ -n "$duree" ]; then
+        champ "Connecté à cette borne" "$((duree / 60)) min"
+    fi
+    if [ -n "$retries" ]; then
+        champ "Paquets" "$retries renvois, ${echecs:-?} échecs"
+    fi
+}
+
+balayage() {
+    local actuelle
+    actuelle=$(iw dev "$IFACE" link | awk '/^Connected to/ {print $3}')
+    echo
+    echo "== Bornes visibles (balayage, quelques secondes) =="
+    # Une ligne par borne : bssid|ssid|freq|signal|appareils|occupation
+    $SUDO iw dev "$IFACE" scan 2>/dev/null | awk '
+        function sortie() {
+            if (bssid != "") printf "%s|%s|%s|%s|%s|%s\n", bssid, ssid, freq, sig, sta, occ
+        }
+        /^BSS / { sortie(); bssid = substr($2, 1, 17); ssid = ""; freq = ""; sig = ""; sta = "-"; occ = "-" }
+        /^\tfreq:/ { freq = $2 }
+        /^\tsignal:/ { sig = sprintf("%d", $2) }
+        /^\tSSID:/ { s = $0; sub(/^\tSSID: ?/, "", s); ssid = (s == "") ? "(caché)" : s }
+        /station count:/ { sta = $NF }
+        /channel utilisation:/ { split($NF, u, "/"); if (u[2] > 0) occ = int(u[1] * 100 / u[2] + 0.5) "%" }
+        END { sortie() }
+    ' | sort -t'|' -k4 -gr | while IFS='|' read -r bssid ssid freq sig sta occ; do
+        IFS="|" read -r b c < <(bande_canal "$freq")
+        marque=" "
+        [ "$bssid" = "$actuelle" ] && marque="*"
+        # Les radios d'une même borne physique partagent en général les 5 premiers octets.
+        physique=$(echo "$bssid" | cut -c1-14)
+        printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$marque" "$bssid" "$ssid" "$b" "$c" "$sig" "$sta" "$occ|$physique"
+    done | {
+        printf '  %-1s %-17s %-14s %-8s %-6s %-8s %-9s %-9s %s\n' "" "BSSID" "Réseau" "Bande" "Canal" "Signal" "Appareils" "Occupat." "Borne physique"
+        declare -A numero=()
+        n=0
+        while IFS='|' read -r marque bssid ssid b c sig sta occ physique; do
+            if [ -z "${numero[$physique]:-}" ]; then n=$((n + 1)); numero[$physique]=$n; fi
+            printf '  %-1s %-17s %-14.14s %-8s %-6s %-8s %-9s %-9s n°%s\n' "$marque" "$bssid" "$ssid" "$b" "$c" "${sig} dBm" "$sta" "$occ" "${numero[$physique]}"
+        done
+        echo
+        echo "  * = borne utilisée. « Appareils » et « Occupat. » ne s'affichent que si la borne"
+        echo "  diffuse sa charge (champ BSS Load) ; « - » = non diffusé. « Borne physique » est"
+        echo "  une estimation : les radios 2,4 et 5 GHz d'un même boîtier ont presque la même adresse."
+    }
+}
+
+suivre() {
+    local precedente="" lien bssid signal tx
+    echo "Suivi de $IFACE toutes les ${INTERVALLE} s (Ctrl+C pour arrêter)"
+    while true; do
+        lien=$(iw dev "$IFACE" link)
+        bssid=$(echo "$lien" | awk '/^Connected to/ {print $3}')
+        signal=$(echo "$lien" | awk '/signal:/ {print $2}')
+        tx=$(echo "$lien" | sed -n 's/^\s*tx bitrate: \([0-9.]*\) MBit\/s.*/\1/p')
+        if [ -z "$bssid" ]; then
+            echo "$(date +%T)  DÉCONNECTÉ"
+        else
+            note=""
+            if [ -n "$precedente" ] && [ "$bssid" != "$precedente" ]; then
+                note="  <== CHANGEMENT de borne (avant : $precedente)"
+            fi
+            echo "$(date +%T)  borne=$bssid  signal=${signal:-?} dBm  débit=${tx:-?} Mbit/s$note"
+            precedente="$bssid"
+        fi
+        sleep "$INTERVALLE"
+    done
+}
+
+if [ "$SUIVRE" -eq 1 ]; then
+    suivre
+else
+    connexion
+    balayage
+fi
