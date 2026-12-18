@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# verif-reseau : vérifie d'un coup toute la configuration réseau et sécurité de la machine.
+# Chaque point affiche OK, ÉCHEC ou « -- » (ignoré : composant absent ou non configuré).
+# Les valeurs propres à une machine viennent du fichier de réglages, jamais du code.
+# Code de sortie : nombre d'échecs (0 = tout va bien).
+set -u
+
+VERSION="1.0"
+CONF="${VERIF_RESEAU_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/verif-reseau.conf}"
+
+aide() {
+    cat <<EOF
+Usage : verif-reseau [-h|--help] [-V|--version]
+
+Vérifie : gestionnaire réseau unique, Wi-Fi (une seule adresse, une seule route),
+sécurité eduroam, pilote Wi-Fi, DNS chiffré, pare-feu, SSH, etckeeper,
+Mullvad, Tailscale et le lien câblé vers le serveur.
+
+Réglages lus dans : $CONF
+(variables : WIFI, ETH, EAP_CONNEXION, EAP_SERVEUR, DNS_LOCAL, SERVEUR_LAN)
+Un point dont le réglage est vide est ignoré.
+EOF
+}
+case "${1:-}" in
+    -h|--help) aide; exit 0 ;;
+    -V|--version) echo "verif-reseau $VERSION"; exit 0 ;;
+    "") ;;
+    *) echo "Option inconnue : $1 (voir verif-reseau --help)" >&2; exit 2 ;;
+esac
+
+# Valeurs par défaut (détectées), remplacées par le fichier de réglages s'il existe.
+WIFI=$(iw dev 2>/dev/null | awk '/Interface/ {print $2; exit}')
+ETH=""
+EAP_CONNEXION=""
+EAP_SERVEUR=""
+DNS_LOCAL=""
+SERVEUR_LAN=""
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+OK=0; ECHECS=0; IGNORES=0
+section() { printf '\n== %s ==\n' "$*"; }
+ok()      { printf '  OK     %s\n' "$*"; OK=$((OK + 1)); }
+echec()   { printf '  ÉCHEC  %s\n' "$*"; ECHECS=$((ECHECS + 1)); }
+ignore()  { printf '  --     %s\n' "$*"; IGNORES=$((IGNORES + 1)); }
+a()       { command -v "$1" >/dev/null 2>&1; }
+actif()   { systemctl is-active --quiet "$1" 2>/dev/null; }
+unite()   { systemctl list-unit-files "$1" >/dev/null 2>&1; }
+verifie() { # verifie "libellé" commande... : OK si la commande réussit
+    local libelle="$1"; shift
+    if "$@" >/dev/null 2>&1; then ok "$libelle"; else echec "$libelle"; fi
+}
+
+echo "verif-reseau — $(hostnamectl hostname 2>/dev/null || hostname) — $(date '+%d/%m/%Y %H:%M')"
+sudo -v || { echo "Les droits sudo sont nécessaires." >&2; exit 1; }
+
+section "Gestionnaire réseau"
+verifie "NetworkManager actif" actif NetworkManager
+autres=0
+for autre in systemd-networkd dhcpcd iwd connman; do
+    if actif "$autre"; then echec "$autre tourne aussi (deux gestionnaires se gênent)"; autres=1; fi
+done
+[ "$autres" -eq 0 ] && ok "aucun autre gestionnaire réseau actif"
+
+section "Wi-Fi"
+if [ -z "$WIFI" ]; then
+    ignore "aucune carte Wi-Fi"
+else
+    if nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -q "^$WIFI:connected"; then
+        ok "$WIFI connecté ($(nmcli -g GENERAL.CONNECTION device show "$WIFI" 2>/dev/null))"
+    else
+        echec "$WIFI non connecté"
+    fi
+    n=$(ip -4 -o addr show dev "$WIFI" 2>/dev/null | wc -l)
+    [ "$n" -eq 1 ] && ok "une seule adresse IPv4" || echec "$n adresses IPv4 sur $WIFI (attendu : 1)"
+    n=$(ip -4 route show default dev "$WIFI" 2>/dev/null | wc -l)
+    [ "$n" -eq 1 ] && ok "une seule route par défaut" || echec "$n routes par défaut sur $WIFI (attendu : 1)"
+    if [ -r /sys/module/rtw89_core/parameters/disable_ps_mode ]; then
+        [ "$(cat /sys/module/rtw89_core/parameters/disable_ps_mode)" = "Y" ] \
+            && ok "pilote rtw89 : économie d'énergie coupée" \
+            || echec "pilote rtw89 : économie d'énergie active"
+    fi
+    ps=$(iw dev "$WIFI" get power_save 2>/dev/null | awk '{print $NF}')
+    [ "$ps" = "off" ] && ok "économie d'énergie Wi-Fi : off" || echec "économie d'énergie Wi-Fi : ${ps:-?}"
+fi
+
+section "Sécurité eduroam"
+if [ -z "$EAP_CONNEXION" ]; then
+    ignore "EAP_CONNEXION non réglé"
+elif ! nmcli -t connection show "$EAP_CONNEXION" >/dev/null 2>&1; then
+    echec "connexion « $EAP_CONNEXION » introuvable"
+else
+    g() { nmcli -g "$1" connection show "$EAP_CONNEXION" 2>/dev/null; }
+    [ -n "$(g 802-1x.ca-cert)" ] && ok "certificat d'autorité configuré" || echec "aucun certificat d'autorité (fausse borne possible)"
+    if [ -n "$EAP_SERVEUR" ]; then
+        m="$(g 802-1x.domain-match)$(g 802-1x.domain-suffix-match)"
+        [ "$m" = "$EAP_SERVEUR" ] && ok "serveur vérifié : $EAP_SERVEUR" || echec "serveur vérifié : « $m » au lieu de « $EAP_SERVEUR »"
+    fi
+    [ -n "$(g 802-1x.anonymous-identity)" ] && ok "identité anonyme" || echec "pas d'identité anonyme"
+    [ -z "$(g connection.permissions)" ] && ok "disponible avant l'ouverture de session" || echec "réservée à un utilisateur (pas de Wi-Fi avant connexion)"
+fi
+
+section "DNS"
+verifie "systemd-resolved actif" actif systemd-resolved
+if [ -n "$DNS_LOCAL" ]; then
+    unite dnscrypt-proxy.service && verifie "dnscrypt-proxy actif" actif dnscrypt-proxy
+    resolvectl dns 2>/dev/null | grep -q "^Global: $DNS_LOCAL" \
+        && ok "DNS global : $DNS_LOCAL (relais chiffré)" || echec "DNS global différent de $DNS_LOCAL"
+    resolvectl domain 2>/dev/null | grep -q '^Global: .*~\.' \
+        && ok "toutes les requêtes passent par le DNS global (~.)" || echec "règle ~. absente du DNS global"
+    for lien in $(resolvectl domain 2>/dev/null | awk -F'[()]' '/^Link/ && /~\./ {print $2}'); do
+        case "$lien" in wg*-mullvad) ;; *) echec "$lien prend aussi tout le DNS (~.)" ;; esac
+    done
+fi
+verifie "résolution de noms (wikipedia.org)" resolvectl query wikipedia.org
+
+section "Pare-feu et SSH"
+if a ufw; then
+    st=$(sudo ufw status verbose 2>/dev/null)
+    echo "$st" | grep -q '^Status: active' && ok "ufw actif" || echec "ufw inactif"
+    echo "$st" | grep -q 'deny (incoming)' && ok "entrées refusées par défaut" || echec "entrées non refusées par défaut"
+else
+    ignore "ufw absent"
+fi
+if actif nftables; then echec "nftables.service actif (son flush ruleset efface ufw et Mullvad)"; fi
+if a sshd; then
+    t=$(sudo sshd -T 2>/dev/null)
+    echo "$t" | grep -q '^passwordauthentication no' && ok "SSH : mot de passe refusé (clés seules)" || echec "SSH : connexion par mot de passe possible"
+    echo "$t" | grep -q '^permitrootlogin no' && ok "SSH : root interdit" || echec "SSH : root autorisé"
+fi
+
+section "etckeeper"
+if a etckeeper; then
+    verifie "commit quotidien actif (etckeeper.timer)" actif etckeeper.timer
+    [ "$(sudo stat -c '%a' /etc/.git 2>/dev/null)" = "700" ] && ok "dépôt /etc/.git lisible par root seul" || echec "droits de /etc/.git différents de 700"
+    if sudo etckeeper unclean 2>/dev/null; then
+        echec "modifications de /etc non enregistrées (sudo etckeeper commit \"…\")"
+    else
+        ok "tout /etc est enregistré"
+    fi
+    sudo git -C /etc remote 2>/dev/null | grep -q . && echec "le dépôt /etc a une destination distante (secrets !)" || ok "aucun dépôt distant"
+else
+    ignore "etckeeper absent"
+fi
+
+section "Mullvad"
+if a mullvad; then
+    verifie "service mullvad-daemon actif" actif mullvad-daemon
+    mullvad auto-connect get 2>/dev/null | grep -qi 'on' && ok "connexion automatique au démarrage" || echec "connexion automatique désactivée"
+    mullvad lan get 2>/dev/null | grep -qi 'allow' && ok "partage du réseau local autorisé" || echec "partage du réseau local bloqué"
+    s=$(mullvad status 2>/dev/null | head -n 1)
+    if [ "$s" = "Connected" ]; then
+        ok "connecté ($(mullvad status 2>/dev/null | awk -F': *' '/Visible location/ {print $2}'))"
+        curl -s --max-time 8 https://am.i.mullvad.net/connected 2>/dev/null | grep -q 'You are connected' \
+            && ok "vérifié par Mullvad : le trafic sort bien par le VPN" || echec "le site de Mullvad ne confirme pas la connexion"
+    else
+        echec "état : ${s:-inconnu} (attendu : Connected)"
+    fi
+else
+    ignore "Mullvad absent"
+fi
+
+section "Tailscale"
+if a tailscale && unite tailscaled.service; then
+    verifie "service tailscaled actif" actif tailscaled
+    nc=$(tailscale netcheck 2>/dev/null)
+    echo "$nc" | grep -q 'UDP: true' && ok "Tailscale joint ses serveurs (UDP)" || echec "Tailscale ne joint pas ses serveurs (UDP)"
+    if a mullvad; then
+        sudo nft list table inet mullvad-tailscale >/dev/null 2>&1 \
+            && ok "table de cohabitation Mullvad + Tailscale chargée" || echec "table mullvad-tailscale absente"
+    fi
+else
+    ignore "Tailscale absent"
+fi
+
+section "Lien câblé vers le serveur"
+if [ -z "$SERVEUR_LAN" ]; then
+    ignore "SERVEUR_LAN non réglé"
+else
+    verifie "le serveur $SERVEUR_LAN répond${ETH:+ (via $ETH)}" ping -c2 -W2 ${ETH:+-I "$ETH"} "$SERVEUR_LAN"
+fi
+
+printf '\n== Bilan : %d OK, %d échec(s), %d ignoré(s) ==\n' "$OK" "$ECHECS" "$IGNORES"
+exit "$(( ECHECS > 125 ? 125 : ECHECS ))"
