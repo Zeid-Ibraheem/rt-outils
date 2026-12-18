@@ -5,7 +5,7 @@
 # Code de sortie : nombre d'échecs (0 = tout va bien).
 set -u
 
-VERSION="1.0"
+VERSION="1.1"
 CONF="${VERIF_RESEAU_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/verif-reseau.conf}"
 
 aide() {
@@ -125,8 +125,8 @@ fi
 if actif nftables; then echec "nftables.service actif (son flush ruleset efface ufw et Mullvad)"; fi
 if a sshd; then
     t=$(sudo sshd -T 2>/dev/null)
-    echo "$t" | grep -q '^passwordauthentication no' && ok "SSH : mot de passe refusé (clés seules)" || echec "SSH : connexion par mot de passe possible"
-    echo "$t" | grep -q '^permitrootlogin no' && ok "SSH : root interdit" || echec "SSH : root autorisé"
+    echo "$t" | grep -qi '^passwordauthentication no' && ok "SSH : mot de passe refusé (clés seules)" || echec "SSH : connexion par mot de passe possible"
+    echo "$t" | grep -qi '^permitrootlogin no' && ok "SSH : root interdit" || echec "SSH : root autorisé"
 fi
 
 section "etckeeper"
@@ -166,8 +166,17 @@ if a tailscale && unite tailscaled.service; then
     nc=$(tailscale netcheck 2>/dev/null)
     echo "$nc" | grep -q 'UDP: true' && ok "Tailscale joint ses serveurs (UDP)" || echec "Tailscale ne joint pas ses serveurs (UDP)"
     if a mullvad; then
-        sudo nft list table inet mullvad-tailscale >/dev/null 2>&1 \
-            && ok "table de cohabitation Mullvad + Tailscale chargée" || echec "table mullvad-tailscale absente"
+        table=$(sudo nft list table inet mullvad-tailscale 2>/dev/null)
+        if [ -z "$table" ]; then
+            echec "table mullvad-tailscale absente"
+        elif echo "$table" | grep -q 'chain tailscaled'; then
+            ok "table de cohabitation Mullvad + Tailscale chargée (v2)"
+        else
+            echec "table mullvad-tailscale sans la règle tailscaled (installer la v2)"
+        fi
+        if [ "$(mullvad status 2>/dev/null | head -n 1)" != "Connected" ]; then
+            ignore "cohabitation non testée : Mullvad n'est pas connecté"
+        fi
     fi
 else
     ignore "Tailscale absent"
